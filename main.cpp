@@ -1,6 +1,7 @@
 #include <mysql.h>
 #include <mysqld_error.h>
 #include <array>
+#include <charconv>
 #include <cstdlib>
 #include <future>
 #include <iostream>
@@ -126,6 +127,54 @@ void showEntries(MYSQL* connection) {
     }
 }
 
+void editDescription(MYSQL* connection) {
+    std::string input;
+    if (!readLine("ID записи: ", input)) {
+        return;
+    }
+    unsigned long long id = 0;
+    const auto end = input.data() + input.size();
+    const auto parsed = std::from_chars(input.data(), end, id);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || id == 0) {
+        std::cout << "Введите положительный ID записи.\n";
+        return;
+    }
+
+    std::string description;
+    if (!readLine("Новое описание (можно оставить пустым): ", description)) {
+        return;
+    }
+
+    std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> statement(
+        mysql_stmt_init(connection), mysql_stmt_close
+    );
+    if (!statement) {
+        std::cerr << "Ошибка MySQL: " << mysql_error(connection) << '\n';
+        return;
+    }
+
+    constexpr char update[] = "UPDATE ledger_entries SET description = ? WHERE id = ?";
+    MYSQL_BIND parameters[2]{};
+    parameters[0].buffer_type = MYSQL_TYPE_STRING;
+    parameters[0].buffer = description.data();
+    parameters[0].buffer_length = description.size();
+    parameters[1].buffer_type = MYSQL_TYPE_LONGLONG;
+    parameters[1].buffer = &id;
+    parameters[1].is_unsigned = true;
+    if (mysql_stmt_prepare(statement.get(), update, sizeof(update) - 1) != 0 ||
+        mysql_stmt_bind_param(statement.get(), parameters) != 0 ||
+        mysql_stmt_execute(statement.get()) != 0) {
+        std::cerr << "Ошибка обновления: " << mysql_stmt_error(statement.get()) << '\n';
+        return;
+    }
+
+    if (mysql_stmt_affected_rows(statement.get()) == 0) {
+        std::cout << "Запись не найдена или описание уже совпадает.\n";
+    } else {
+        std::cout << "Описание обновлено.\n";
+    }
+}
+
 int runMenu(std::weak_ptr<MYSQL> weakConnection) {
     std::future<std::string> pendingSave;
     auto finishSave = [&pendingSave] {
@@ -136,12 +185,12 @@ int runMenu(std::weak_ptr<MYSQL> weakConnection) {
 
     std::string choice;
     while (readLine("\n1. Добавить доход\n2. Добавить расход\n"
-                    "3. Показать записи\n0. Выйти\n> ", choice)) {
+                    "3. Показать записи\n4. Изменить описание\n0. Выйти\n> ", choice)) {
         if (choice == "0") {
             break;
         }
-        if (choice != "1" && choice != "2" && choice != "3") {
-            std::cout << "Выберите пункт от 0 до 3.\n";
+        if (choice != "1" && choice != "2" && choice != "3" && choice != "4") {
+            std::cout << "Выберите пункт от 0 до 4.\n";
             continue;
         }
 
@@ -186,8 +235,10 @@ int runMenu(std::weak_ptr<MYSQL> weakConnection) {
             };
             pendingSave = std::async(std::launch::async, saveEntry,
                                      std::move(connection), std::move(values));
-        } else {
+        } else if (choice == "3") {
             showEntries(connection.get());
+        } else {
+            editDescription(connection.get());
         }
     }
     finishSave();
