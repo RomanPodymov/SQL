@@ -130,8 +130,9 @@ void showEntries(MYSQL* connection) {
 
 void showUsedCategories(MYSQL* connection) {
     constexpr char select[] =
-        "SELECT DISTINCT categories.entry_type, categories.name "
+        "SELECT categories.entry_type, categories.name, COUNT(*), SUM(ledger_entries.amount) "
         "FROM ledger_entries JOIN categories ON categories.id = ledger_entries.category_id "
+        "GROUP BY categories.entry_type, categories.name "
         "ORDER BY categories.entry_type, categories.name";
     if (mysql_query(connection, select) != 0) {
         std::cerr << mysql_error(connection) << '\n';
@@ -150,10 +151,10 @@ void showUsedCategories(MYSQL* connection) {
         return;
     }
 
-    std::cout << "Тип | Категория\n";
+    std::cout << "Тип | Категория | Записей | Сумма\n";
     while (auto row = mysql_fetch_row(result.get())) {
         std::cout << (std::string(row[0]) == "income" ? "Доход" : "Расход")
-                  << " | " << row[1] << '\n';
+                  << " | " << row[1] << " | " << row[2] << " | " << row[3] << '\n';
     }
 }
 
