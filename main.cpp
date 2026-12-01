@@ -1,9 +1,12 @@
 #include <mysql.h>
+#include <array>
 #include <cstdlib>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <regex>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -12,40 +15,26 @@ bool readLine(const char* prompt, std::string& value) {
     return static_cast<bool>(std::getline(std::cin, value));
 }
 
-bool addEntry(MYSQL* connection, const char* type) {
-    std::string amount;
-    if (!readLine("Сумма: ", amount)) {
-        return false;
+std::string saveEntry(std::shared_ptr<MYSQL> connection,
+                      std::array<std::string, 3> values) {
+    if (mysql_thread_init() != 0) {
+        return "Не удалось инициализировать MySQL в фоновом потоке.";
     }
-
-    static const std::regex amountPattern("[0-9]{1,10}([.,][0-9]{1,2})?");
-    if (!std::regex_match(amount, amountPattern) ||
-        amount.find_first_of("123456789") == std::string::npos) {
-        std::cout << "Введите положительную сумму, например 125,50.\n";
-        return true;
-    }
-    if (auto comma = amount.find(','); comma != std::string::npos) {
-        amount[comma] = '.';
-    }
-
-    std::string description;
-    if (!readLine("Описание (можно оставить пустым): ", description)) {
-        return false;
-    }
+    struct MySQLThreadCleanup {
+        ~MySQLThreadCleanup() { mysql_thread_end(); }
+    } cleanup;
 
     std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> statement(
-        mysql_stmt_init(connection), mysql_stmt_close
+        mysql_stmt_init(connection.get()), mysql_stmt_close
     );
     if (!statement) {
-        std::cerr << "Ошибка MySQL: " << mysql_error(connection) << '\n';
-        return true;
+        return std::string("Ошибка MySQL: ") + mysql_error(connection.get());
     }
 
     constexpr char insert[] =
         "INSERT INTO ledger_entries (entry_type, amount, description) VALUES (?, ?, ?)";
-    std::string values[] = {type, amount, description};
     MYSQL_BIND parameters[3]{};
-    for (int i = 0; i < 3; ++i) {
+    for (std::size_t i = 0; i < values.size(); ++i) {
         parameters[i].buffer_type = MYSQL_TYPE_STRING;
         parameters[i].buffer = values[i].data();
         parameters[i].buffer_length = values[i].size();
@@ -54,11 +43,9 @@ bool addEntry(MYSQL* connection, const char* type) {
     if (mysql_stmt_prepare(statement.get(), insert, sizeof(insert) - 1) != 0 ||
         mysql_stmt_bind_param(statement.get(), parameters) != 0 ||
         mysql_stmt_execute(statement.get()) != 0) {
-        std::cerr << "Запись не сохранена: " << mysql_stmt_error(statement.get()) << '\n';
-    } else {
-        std::cout << "Запись сохранена.\n";
+        return std::string("Запись не сохранена: ") + mysql_stmt_error(statement.get());
     }
-    return true;
+    return "Запись сохранена.";
 }
 
 void showEntries(MYSQL* connection) {
@@ -91,6 +78,13 @@ void showEntries(MYSQL* connection) {
 }
 
 int runMenu(std::weak_ptr<MYSQL> weakConnection) {
+    std::future<std::string> pendingSave;
+    auto finishSave = [&pendingSave] {
+        if (pendingSave.valid()) {
+            std::cout << pendingSave.get() << '\n';
+        }
+    };
+
     std::string choice;
     while (readLine("\n1. Добавить доход\n2. Добавить расход\n"
                     "3. Показать записи\n0. Выйти\n> ", choice)) {
@@ -102,6 +96,8 @@ int runMenu(std::weak_ptr<MYSQL> weakConnection) {
             continue;
         }
 
+        // The previous save must finish before this connection is used again.
+        finishSave();
         auto connection = weakConnection.lock();
         if (!connection) {
             std::cerr << "Соединение с MySQL уже закрыто.\n";
@@ -109,13 +105,36 @@ int runMenu(std::weak_ptr<MYSQL> weakConnection) {
         }
 
         if (choice == "1" || choice == "2") {
-            if (!addEntry(connection.get(), choice == "1" ? "income" : "expense")) {
+            std::string amount;
+            if (!readLine("Сумма: ", amount)) {
                 break;
             }
+
+            static const std::regex amountPattern("[0-9]{1,10}([.,][0-9]{1,2})?");
+            if (!std::regex_match(amount, amountPattern) ||
+                amount.find_first_of("123456789") == std::string::npos) {
+                std::cout << "Введите положительную сумму, например 125,50.\n";
+                continue;
+            }
+            if (auto comma = amount.find(','); comma != std::string::npos) {
+                amount[comma] = '.';
+            }
+
+            std::string description;
+            if (!readLine("Описание (можно оставить пустым): ", description)) {
+                break;
+            }
+
+            std::array<std::string, 3> values = {
+                choice == "1" ? "income" : "expense", std::move(amount), std::move(description)
+            };
+            pendingSave = std::async(std::launch::async, saveEntry,
+                                     std::move(connection), std::move(values));
         } else {
             showEntries(connection.get());
         }
     }
+    finishSave();
     return 0;
 }
 
