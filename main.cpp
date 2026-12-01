@@ -4,8 +4,8 @@
 #include <memory>
 
 int main() {
-    const char* password = std::getenv("MYSQL_APP_PASSWORD");
-    if (password == nullptr) {
+    auto password = std::getenv("MYSQL_APP_PASSWORD");
+    if (!password) {
         std::cerr << "Set MYSQL_APP_PASSWORD before running.\n";
         return 1;
     }
@@ -37,7 +37,7 @@ int main() {
         return 1;
     }
 
-    if (MYSQL_ROW row = mysql_fetch_row(result.get())) {
+    if (auto row = mysql_fetch_row(result.get())) {
         std::cout << "Database: " << row[0] << '\n'
                   << "MySQL version: " << row[1] << '\n';
         return 0;
