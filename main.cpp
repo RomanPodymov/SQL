@@ -98,10 +98,11 @@ std::optional<std::string> chooseCategory(MYSQL* connection, bool income) {
 
 void showEntries(MYSQL* connection) {
     constexpr char select[] =
-        "SELECT e.id, e.created_at, e.entry_type, e.amount, e.description, "
-        "COALESCE(c.name, 'Без категории') "
-        "FROM ledger_entries AS e LEFT JOIN categories AS c ON c.id = e.category_id "
-        "ORDER BY e.id";
+        "SELECT ledger_entries.id, ledger_entries.created_at, ledger_entries.entry_type, "
+        "ledger_entries.amount, ledger_entries.description, "
+        "COALESCE(categories.name, 'Без категории') "
+        "FROM ledger_entries LEFT JOIN categories ON categories.id = ledger_entries.category_id "
+        "ORDER BY ledger_entries.id";
     if (mysql_query(connection, select) != 0) {
         std::cerr << mysql_error(connection) << '\n';
         return;
@@ -129,9 +130,9 @@ void showEntries(MYSQL* connection) {
 
 void showUsedCategories(MYSQL* connection) {
     constexpr char select[] =
-        "SELECT DISTINCT c.entry_type, c.name "
-        "FROM ledger_entries AS e JOIN categories AS c ON c.id = e.category_id "
-        "ORDER BY c.entry_type, c.name";
+        "SELECT DISTINCT categories.entry_type, categories.name "
+        "FROM ledger_entries JOIN categories ON categories.id = ledger_entries.category_id "
+        "ORDER BY categories.entry_type, categories.name";
     if (mysql_query(connection, select) != 0) {
         std::cerr << mysql_error(connection) << '\n';
         return;
