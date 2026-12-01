@@ -1,12 +1,15 @@
 #include <mysql.h>
+#include <mysqld_error.h>
 #include <array>
 #include <cstdlib>
 #include <future>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <regex>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -16,7 +19,7 @@ bool readLine(const char* prompt, std::string& value) {
 }
 
 std::string saveEntry(std::shared_ptr<MYSQL> connection,
-                      std::array<std::string, 3> values) {
+                      std::array<std::string, 4> values) {
     if (mysql_thread_init() != 0) {
         return "Не удалось инициализировать MySQL в фоновом потоке.";
     }
@@ -32,12 +35,18 @@ std::string saveEntry(std::shared_ptr<MYSQL> connection,
     }
 
     constexpr char insert[] =
-        "INSERT INTO ledger_entries (entry_type, amount, description) VALUES (?, ?, ?)";
-    MYSQL_BIND parameters[3]{};
+        "INSERT INTO ledger_entries (entry_type, amount, description, category_id) "
+        "VALUES (?, ?, ?, ?)";
+    MYSQL_BIND parameters[4]{};
     for (std::size_t i = 0; i < values.size(); ++i) {
         parameters[i].buffer_type = MYSQL_TYPE_STRING;
         parameters[i].buffer = values[i].data();
         parameters[i].buffer_length = values[i].size();
+    }
+
+    if (values.back().empty()) {
+        parameters[3] = {};
+        parameters[3].buffer_type = MYSQL_TYPE_NULL;
     }
 
     if (mysql_stmt_prepare(statement.get(), insert, sizeof(insert) - 1) != 0 ||
@@ -48,10 +57,50 @@ std::string saveEntry(std::shared_ptr<MYSQL> connection,
     return "Запись сохранена.";
 }
 
+std::optional<std::string> chooseCategory(MYSQL* connection, bool income) {
+    const char* query = income
+        ? "SELECT id, name FROM categories WHERE entry_type = 'income' ORDER BY id"
+        : "SELECT id, name FROM categories WHERE entry_type = 'expense' ORDER BY id";
+    if (mysql_query(connection, query) != 0) {
+        std::cerr << mysql_error(connection) << '\n';
+        return std::nullopt;
+    }
+    std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> result(
+        mysql_store_result(connection), mysql_free_result
+    );
+    if (!result) {
+        std::cerr << mysql_error(connection) << '\n';
+        return std::nullopt;
+    }
+
+    std::vector<std::string> ids;
+    std::cout << "0. Без категории\n";
+    while (auto row = mysql_fetch_row(result.get())) {
+        ids.emplace_back(row[0]);
+        std::cout << row[0] << ". " << row[1] << '\n';
+    }
+
+    std::string choice;
+    while (readLine("Номер категории: ", choice)) {
+        if (choice == "0") {
+            return std::string{};
+        }
+        for (const auto& id : ids) {
+            if (choice == id) {
+                return id;
+            }
+        }
+        std::cout << "Выберите номер из списка.\n";
+    }
+    return std::nullopt;
+}
+
 void showEntries(MYSQL* connection) {
     constexpr char select[] =
-        "SELECT id, created_at, entry_type, amount, description "
-        "FROM ledger_entries ORDER BY id";
+        "SELECT e.id, e.created_at, e.entry_type, e.amount, e.description, "
+        "COALESCE(c.name, 'Без категории') "
+        "FROM ledger_entries AS e LEFT JOIN categories AS c ON c.id = e.category_id "
+        "ORDER BY e.id";
     if (mysql_query(connection, select) != 0) {
         std::cerr << mysql_error(connection) << '\n';
         return;
@@ -69,11 +118,11 @@ void showEntries(MYSQL* connection) {
         return;
     }
 
-    std::cout << "ID | Дата и время       | Тип    | Сумма | Описание\n";
+    std::cout << "ID | Дата и время       | Тип    | Сумма | Категория | Описание\n";
     while (auto row = mysql_fetch_row(result.get())) {
         std::cout << row[0] << " | " << row[1] << " | "
                   << (std::string(row[2]) == "income" ? "Доход " : "Расход")
-                  << " | " << row[3] << " | " << row[4] << '\n';
+                  << " | " << row[3] << " | " << row[5] << " | " << row[4] << '\n';
     }
 }
 
@@ -120,13 +169,20 @@ int runMenu(std::weak_ptr<MYSQL> weakConnection) {
                 amount[comma] = '.';
             }
 
+            const bool income = choice == "1";
+            auto category = chooseCategory(connection.get(), income);
+            if (!category) {
+                continue;
+            }
+
             std::string description;
             if (!readLine("Описание (можно оставить пустым): ", description)) {
                 break;
             }
 
-            std::array<std::string, 3> values = {
-                choice == "1" ? "income" : "expense", std::move(amount), std::move(description)
+            std::array<std::string, 4> values = {
+                income ? "income" : "expense", std::move(amount),
+                std::move(description), std::move(*category)
             };
             pendingSave = std::async(std::launch::async, saveEntry,
                                      std::move(connection), std::move(values));
@@ -165,17 +221,70 @@ int main() {
         return 1;
     }
 
+    constexpr char createCategories[] = R"sql(
+        CREATE TABLE IF NOT EXISTS categories (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            name VARCHAR(100) NOT NULL,
+            entry_type ENUM('income', 'expense') NOT NULL,
+            UNIQUE (entry_type, name)
+        ) ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4
+    )sql";
+    if (mysql_query(connection.get(), createCategories) != 0) {
+        std::cerr << "Не удалось создать таблицу категорий: "
+                  << mysql_error(connection.get()) << '\n';
+        return 1;
+    }
+
     constexpr char createTable[] = R"sql(
         CREATE TABLE IF NOT EXISTS ledger_entries (
             id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             entry_type ENUM('income', 'expense') NOT NULL,
             amount DECIMAL(12, 2) NOT NULL CHECK (amount > 0),
-            description VARCHAR(255) NOT NULL
+            description VARCHAR(255) NOT NULL,
+            category_id BIGINT UNSIGNED NULL,
+            CONSTRAINT fk_ledger_category FOREIGN KEY (category_id) REFERENCES categories(id)
         ) ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4
     )sql";
     if (mysql_query(connection.get(), createTable) != 0) {
         std::cerr << "Не удалось создать таблицу: " << mysql_error(connection.get()) << '\n';
+        return 1;
+    }
+
+    if (mysql_query(connection.get(), "SHOW COLUMNS FROM ledger_entries WHERE Field = 'category_id'") != 0) {
+        std::cerr << mysql_error(connection.get()) << '\n';
+        return 1;
+    }
+    std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> columns(
+        mysql_store_result(connection.get()), mysql_free_result
+    );
+    if (!columns) {
+        std::cerr << mysql_error(connection.get()) << '\n';
+        return 1;
+    }
+    const bool needsMigration = mysql_num_rows(columns.get()) == 0;
+    columns.reset();
+    constexpr char addCategoryColumn[] = R"sql(
+        ALTER TABLE ledger_entries
+            ADD COLUMN category_id BIGINT UNSIGNED NULL,
+            ADD CONSTRAINT fk_ledger_category FOREIGN KEY (category_id) REFERENCES categories(id)
+    )sql";
+    if (needsMigration && mysql_query(connection.get(), addCategoryColumn) != 0 &&
+        mysql_errno(connection.get()) != ER_DUP_FIELDNAME) {
+        std::cerr << "Не удалось обновить таблицу записей: "
+                  << mysql_error(connection.get()) << '\n';
+        return 1;
+    }
+
+    constexpr char seedCategories[] = R"sql(
+        INSERT IGNORE INTO categories (name, entry_type) VALUES
+            ('Зарплата', 'income'), ('Прочие доходы', 'income'),
+            ('Еда', 'expense'), ('Транспорт', 'expense'),
+            ('Жильё', 'expense'), ('Прочие расходы', 'expense')
+    )sql";
+    if (mysql_query(connection.get(), seedCategories) != 0) {
+        std::cerr << "Не удалось добавить начальные категории: "
+                  << mysql_error(connection.get()) << '\n';
         return 1;
     }
 
