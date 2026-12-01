@@ -56,6 +56,40 @@ bool readLine(const std::string& prompt, std::string& value) {
     return static_cast<bool>(std::getline(std::cin, value));
 }
 
+bool validateDescription(std::string_view description, const Catalog& catalog) {
+    constexpr std::size_t maxCharacters = 255; // Matches ledger_entries.description.
+    std::size_t characters = 0;
+    for (std::size_t i = 0; i < description.size(); ++characters) {
+        const auto first = static_cast<unsigned char>(description[i++]);
+        if (first < 0x80) {
+            continue;
+        }
+
+        const std::size_t extra = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+        if (first < 0xc2 || first > 0xf4 || extra > description.size() - i) {
+            std::cerr << catalog.text("entry.invalid_description_utf8") << '\n';
+            return false;
+        }
+
+        // Exclude overlong sequences, surrogate code points, and values above U+10FFFF.
+        const unsigned char minSecond = first == 0xe0 ? 0xa0 : first == 0xf0 ? 0x90 : 0x80;
+        const unsigned char maxSecond = first == 0xed ? 0x9f : first == 0xf4 ? 0x8f : 0xbf;
+        for (std::size_t j = 0; j < extra; ++j) {
+            const auto byte = static_cast<unsigned char>(description[i++]);
+            if (byte < (j == 0 ? minSecond : 0x80) || byte > (j == 0 ? maxSecond : 0xbf)) {
+                std::cerr << catalog.text("entry.invalid_description_utf8") << '\n';
+                return false;
+            }
+        }
+    }
+
+    if (characters > maxCharacters) {
+        std::cerr << catalog.text("entry.description_too_long") << '\n';
+        return false;
+    }
+    return true;
+}
+
 std::string saveEntry(std::shared_ptr<MYSQL> connection,
                       std::array<std::string, 4> values, const Catalog& catalog) {
     if (mysql_thread_init() != 0) {
@@ -212,6 +246,9 @@ void editDescription(MYSQL* connection, const Catalog& catalog) {
     if (!readLine(catalog.text("edit.description") + " ", description)) {
         return;
     }
+    if (!validateDescription(description, catalog)) {
+        return;
+    }
 
     std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> statement(
         mysql_stmt_init(connection), mysql_stmt_close
@@ -302,6 +339,9 @@ int runMenu(std::weak_ptr<MYSQL> weakConnection, const Catalog& catalog) {
             std::string description;
             if (!readLine(catalog.text("entry.description") + " ", description)) {
                 break;
+            }
+            if (!validateDescription(description, catalog)) {
+                continue;
             }
 
             std::array<std::string, 4> values = {
