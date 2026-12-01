@@ -2,6 +2,95 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <regex>
+#include <string>
+
+namespace {
+
+bool readLine(const char* prompt, std::string& value) {
+    std::cout << prompt;
+    return static_cast<bool>(std::getline(std::cin, value));
+}
+
+bool addEntry(MYSQL* connection, const char* type) {
+    std::string amount;
+    if (!readLine("Сумма: ", amount)) {
+        return false;
+    }
+
+    static const std::regex amountPattern("[0-9]{1,10}([.,][0-9]{1,2})?");
+    if (!std::regex_match(amount, amountPattern) ||
+        amount.find_first_of("123456789") == std::string::npos) {
+        std::cout << "Введите положительную сумму, например 125,50.\n";
+        return true;
+    }
+    if (auto comma = amount.find(','); comma != std::string::npos) {
+        amount[comma] = '.';
+    }
+
+    std::string description;
+    if (!readLine("Описание (можно оставить пустым): ", description)) {
+        return false;
+    }
+
+    std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> statement(
+        mysql_stmt_init(connection), mysql_stmt_close
+    );
+    if (!statement) {
+        std::cerr << "Ошибка MySQL: " << mysql_error(connection) << '\n';
+        return true;
+    }
+
+    constexpr char insert[] =
+        "INSERT INTO ledger_entries (entry_type, amount, description) VALUES (?, ?, ?)";
+    std::string values[] = {type, amount, description};
+    MYSQL_BIND parameters[3]{};
+    for (int i = 0; i < 3; ++i) {
+        parameters[i].buffer_type = MYSQL_TYPE_STRING;
+        parameters[i].buffer = values[i].data();
+        parameters[i].buffer_length = values[i].size();
+    }
+
+    if (mysql_stmt_prepare(statement.get(), insert, sizeof(insert) - 1) != 0 ||
+        mysql_stmt_bind_param(statement.get(), parameters) != 0 ||
+        mysql_stmt_execute(statement.get()) != 0) {
+        std::cerr << "Запись не сохранена: " << mysql_stmt_error(statement.get()) << '\n';
+    } else {
+        std::cout << "Запись сохранена.\n";
+    }
+    return true;
+}
+
+void showEntries(MYSQL* connection) {
+    constexpr char select[] =
+        "SELECT id, created_at, entry_type, amount, description "
+        "FROM ledger_entries ORDER BY id";
+    if (mysql_query(connection, select) != 0) {
+        std::cerr << mysql_error(connection) << '\n';
+        return;
+    }
+    std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> result(
+        mysql_store_result(connection), mysql_free_result
+    );
+    if (!result) {
+        std::cerr << mysql_error(connection) << '\n';
+        return;
+    }
+
+    if (mysql_num_rows(result.get()) == 0) {
+        std::cout << "Записей пока нет.\n";
+        return;
+    }
+
+    std::cout << "ID | Дата и время       | Тип    | Сумма | Описание\n";
+    while (auto row = mysql_fetch_row(result.get())) {
+        std::cout << row[0] << " | " << row[1] << " | "
+                  << (std::string(row[2]) == "income" ? "Доход " : "Расход")
+                  << " | " << row[3] << " | " << row[4] << '\n';
+    }
+}
+
+} // namespace
 
 int main() {
     auto password = std::getenv("MYSQL_APP_PASSWORD");
@@ -24,25 +113,39 @@ int main() {
         return 1;
     }
 
-    if (mysql_query(connection.get(), "SELECT DATABASE(), VERSION()") != 0) {
+    if (mysql_set_character_set(connection.get(), "utf8mb4") != 0) {
         std::cerr << mysql_error(connection.get()) << '\n';
         return 1;
     }
 
-    std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> result(
-        mysql_store_result(connection.get()), mysql_free_result
-    );
-    if (!result) {
-        std::cerr << mysql_error(connection.get()) << '\n';
+    constexpr char createTable[] = R"sql(
+        CREATE TABLE IF NOT EXISTS ledger_entries (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            entry_type ENUM('income', 'expense') NOT NULL,
+            amount DECIMAL(12, 2) NOT NULL CHECK (amount > 0),
+            description VARCHAR(255) NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4
+    )sql";
+    if (mysql_query(connection.get(), createTable) != 0) {
+        std::cerr << "Не удалось создать таблицу: " << mysql_error(connection.get()) << '\n';
         return 1;
     }
 
-    if (auto row = mysql_fetch_row(result.get())) {
-        std::cout << "Database: " << row[0] << '\n'
-                  << "MySQL version: " << row[1] << '\n';
-        return 0;
+    std::string choice;
+    while (readLine("\n1. Добавить доход\n2. Добавить расход\n"
+                    "3. Показать записи\n0. Выйти\n> ", choice)) {
+        if (choice == "0") {
+            break;
+        }
+        if (choice == "1" || choice == "2") {
+            if (!addEntry(connection.get(), choice == "1" ? "income" : "expense")) {
+                break;
+            }
+        } else if (choice == "3") {
+            showEntries(connection.get());
+        } else {
+            std::cout << "Выберите пункт от 0 до 3.\n";
+        }
     }
-
-    std::cerr << "The query returned no rows.\n";
-    return 1;
 }
