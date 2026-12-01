@@ -127,6 +127,35 @@ void showEntries(MYSQL* connection) {
     }
 }
 
+void showUsedCategories(MYSQL* connection) {
+    constexpr char select[] =
+        "SELECT DISTINCT c.entry_type, c.name "
+        "FROM ledger_entries AS e JOIN categories AS c ON c.id = e.category_id "
+        "ORDER BY c.entry_type, c.name";
+    if (mysql_query(connection, select) != 0) {
+        std::cerr << mysql_error(connection) << '\n';
+        return;
+    }
+    std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> result(
+        mysql_store_result(connection), mysql_free_result
+    );
+    if (!result) {
+        std::cerr << mysql_error(connection) << '\n';
+        return;
+    }
+
+    if (mysql_num_rows(result.get()) == 0) {
+        std::cout << "Использованных категорий пока нет.\n";
+        return;
+    }
+
+    std::cout << "Тип | Категория\n";
+    while (auto row = mysql_fetch_row(result.get())) {
+        std::cout << (std::string(row[0]) == "income" ? "Доход" : "Расход")
+                  << " | " << row[1] << '\n';
+    }
+}
+
 void editDescription(MYSQL* connection) {
     std::string input;
     if (!readLine("ID записи: ", input)) {
@@ -185,12 +214,13 @@ int runMenu(std::weak_ptr<MYSQL> weakConnection) {
 
     std::string choice;
     while (readLine("\n1. Добавить доход\n2. Добавить расход\n"
-                    "3. Показать записи\n4. Изменить описание\n0. Выйти\n> ", choice)) {
+                    "3. Показать записи\n4. Изменить описание\n"
+                    "5. Показать использованные категории\n0. Выйти\n> ", choice)) {
         if (choice == "0") {
             break;
         }
-        if (choice != "1" && choice != "2" && choice != "3" && choice != "4") {
-            std::cout << "Выберите пункт от 0 до 4.\n";
+        if (choice != "1" && choice != "2" && choice != "3" && choice != "4" && choice != "5") {
+            std::cout << "Выберите пункт от 0 до 5.\n";
             continue;
         }
 
@@ -237,8 +267,10 @@ int runMenu(std::weak_ptr<MYSQL> weakConnection) {
                                      std::move(connection), std::move(values));
         } else if (choice == "3") {
             showEntries(connection.get());
-        } else {
+        } else if (choice == "4") {
             editDescription(connection.get());
+        } else {
+            showUsedCategories(connection.get());
         }
     }
     finishSave();
