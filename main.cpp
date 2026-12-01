@@ -90,6 +90,35 @@ void showEntries(MYSQL* connection) {
     }
 }
 
+int runMenu(std::weak_ptr<MYSQL> weakConnection) {
+    std::string choice;
+    while (readLine("\n1. Добавить доход\n2. Добавить расход\n"
+                    "3. Показать записи\n0. Выйти\n> ", choice)) {
+        if (choice == "0") {
+            break;
+        }
+        if (choice != "1" && choice != "2" && choice != "3") {
+            std::cout << "Выберите пункт от 0 до 3.\n";
+            continue;
+        }
+
+        auto connection = weakConnection.lock();
+        if (!connection) {
+            std::cerr << "Соединение с MySQL уже закрыто.\n";
+            return 1;
+        }
+
+        if (choice == "1" || choice == "2") {
+            if (!addEntry(connection.get(), choice == "1" ? "income" : "expense")) {
+                break;
+            }
+        } else {
+            showEntries(connection.get());
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -99,13 +128,12 @@ int main() {
         return 1;
     }
 
-    std::unique_ptr<MYSQL, decltype(&mysql_close)> connection(
-        mysql_init(nullptr), mysql_close
-    );
-    if (!connection) {
+    auto handle = mysql_init(nullptr);
+    if (!handle) {
         std::cerr << "Could not initialize MySQL client.\n";
         return 1;
     }
+    std::shared_ptr<MYSQL> connection(handle, mysql_close);
 
     if (!mysql_real_connect(connection.get(), "127.0.0.1", "app_user",
                             password, "test_db", 3306, nullptr, 0)) {
@@ -132,20 +160,5 @@ int main() {
         return 1;
     }
 
-    std::string choice;
-    while (readLine("\n1. Добавить доход\n2. Добавить расход\n"
-                    "3. Показать записи\n0. Выйти\n> ", choice)) {
-        if (choice == "0") {
-            break;
-        }
-        if (choice == "1" || choice == "2") {
-            if (!addEntry(connection.get(), choice == "1" ? "income" : "expense")) {
-                break;
-            }
-        } else if (choice == "3") {
-            showEntries(connection.get());
-        } else {
-            std::cout << "Выберите пункт от 0 до 3.\n";
-        }
-    }
+    return runMenu(connection);
 }
