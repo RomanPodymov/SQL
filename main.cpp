@@ -16,8 +16,41 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <unistd.h>
 
 namespace {
+
+std::optional<std::filesystem::path> executableDirectory(const char* argv0) {
+    if (!argv0 || !*argv0) {
+        return std::nullopt;
+    }
+
+    const std::filesystem::path executable(argv0);
+    if (executable.has_parent_path()) {
+        return executable.parent_path();
+    }
+
+    const char* path = std::getenv("PATH");
+    if (!path) {
+        return std::nullopt;
+    }
+
+    std::string_view remaining(path);
+    for (;;) {
+        const auto separator = remaining.find(':');
+        const auto entry = remaining.substr(0, separator);
+        const std::filesystem::path directory(entry.empty() ? "." : entry);
+        const auto candidate = directory / executable;
+        std::error_code error;
+        if (std::filesystem::is_regular_file(candidate, error) && access(candidate.c_str(), X_OK) == 0) {
+            return directory;
+        }
+        if (separator == std::string_view::npos) {
+            return std::nullopt;
+        }
+        remaining.remove_prefix(separator + 1);
+    }
+}
 
 class Catalog {
 public:
@@ -377,12 +410,13 @@ int main(int argc, char* argv[]) {
 
     const auto relativePath = std::filesystem::path("locales") / (language + ".txt");
     Catalog catalog;
-    if (!catalog.load(relativePath) &&
-        !catalog.load(std::filesystem::path(argv[0]).parent_path() / relativePath)) {
-        std::cerr << "Cannot load localization file: " << relativePath.string() << '\n';
-        return 1;
+    if (!catalog.load(relativePath)) {
+        const auto directory = executableDirectory(argv[0]);
+        if (!directory || !catalog.load(*directory / relativePath)) {
+            std::cerr << "Cannot load localization file: " << relativePath.string() << '\n';
+            return 1;
+        }
     }
-
 
     auto password = std::getenv("MYSQL_APP_PASSWORD");
     if (!password) {
