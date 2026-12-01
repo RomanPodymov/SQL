@@ -3,26 +3,63 @@
 #include <array>
 #include <charconv>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <regex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace {
 
-bool readLine(const char* prompt, std::string& value) {
+class Catalog {
+public:
+    bool load(const std::filesystem::path& path) {
+        std::ifstream file(path);
+        if (!file) {
+            return false;
+        }
+        std::unordered_map<std::string, std::string> loaded;
+        for (std::string line; std::getline(file, line);) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (const auto equals = line.find('='); equals != std::string::npos) {
+                loaded.emplace(line.substr(0, equals), line.substr(equals + 1));
+            }
+        }
+        if (file.bad() || loaded.empty()) {
+            return false;
+        }
+        strings = std::move(loaded);
+        return true;
+    }
+
+    std::string text(const std::string& key) const {
+        const auto found = strings.find(key);
+        return found == strings.end() ? key : found->second;
+    }
+
+private:
+    std::unordered_map<std::string, std::string> strings;
+};
+
+bool readLine(const std::string& prompt, std::string& value) {
     std::cout << prompt;
     return static_cast<bool>(std::getline(std::cin, value));
 }
 
 std::string saveEntry(std::shared_ptr<MYSQL> connection,
-                      std::array<std::string, 4> values) {
+                      std::array<std::string, 4> values, const Catalog& catalog) {
     if (mysql_thread_init() != 0) {
-        return "Не удалось инициализировать MySQL в фоновом потоке.";
+        return catalog.text("error.thread");
     }
     struct MySQLThreadCleanup {
         ~MySQLThreadCleanup() { mysql_thread_end(); }
@@ -32,7 +69,7 @@ std::string saveEntry(std::shared_ptr<MYSQL> connection,
         mysql_stmt_init(connection.get()), mysql_stmt_close
     );
     if (!statement) {
-        return std::string("Ошибка MySQL: ") + mysql_error(connection.get());
+        return catalog.text("error.mysql") + " " + mysql_error(connection.get());
     }
 
     constexpr char insert[] =
@@ -53,12 +90,12 @@ std::string saveEntry(std::shared_ptr<MYSQL> connection,
     if (mysql_stmt_prepare(statement.get(), insert, sizeof(insert) - 1) != 0 ||
         mysql_stmt_bind_param(statement.get(), parameters) != 0 ||
         mysql_stmt_execute(statement.get()) != 0) {
-        return std::string("Запись не сохранена: ") + mysql_stmt_error(statement.get());
+        return catalog.text("error.save") + " " + mysql_stmt_error(statement.get());
     }
-    return "Запись сохранена.";
+    return catalog.text("entry.saved");
 }
 
-std::optional<std::string> chooseCategory(MYSQL* connection, bool income) {
+std::optional<std::string> chooseCategory(MYSQL* connection, bool income, const Catalog& catalog) {
     const char* query = income
         ? "SELECT id, name FROM categories WHERE entry_type = 'income' ORDER BY id"
         : "SELECT id, name FROM categories WHERE entry_type = 'expense' ORDER BY id";
@@ -75,14 +112,14 @@ std::optional<std::string> chooseCategory(MYSQL* connection, bool income) {
     }
 
     std::vector<std::string> ids;
-    std::cout << "0. Без категории\n";
+    std::cout << "0. " << catalog.text("category.none") << '\n';
     while (auto row = mysql_fetch_row(result.get())) {
         ids.emplace_back(row[0]);
         std::cout << row[0] << ". " << row[1] << '\n';
     }
 
     std::string choice;
-    while (readLine("Номер категории: ", choice)) {
+    while (readLine(catalog.text("category.prompt") + " ", choice)) {
         if (choice == "0") {
             return std::string{};
         }
@@ -91,16 +128,16 @@ std::optional<std::string> chooseCategory(MYSQL* connection, bool income) {
                 return id;
             }
         }
-        std::cout << "Выберите номер из списка.\n";
+        std::cout << catalog.text("category.invalid") << '\n';
     }
     return std::nullopt;
 }
 
-void showEntries(MYSQL* connection) {
+void showEntries(MYSQL* connection, const Catalog& catalog) {
     constexpr char select[] =
         "SELECT ledger_entries.id, ledger_entries.created_at, ledger_entries.entry_type, "
         "ledger_entries.amount, ledger_entries.description, "
-        "COALESCE(categories.name, 'Без категории') "
+        "categories.name "
         "FROM ledger_entries LEFT JOIN categories ON categories.id = ledger_entries.category_id "
         "ORDER BY ledger_entries.id";
     if (mysql_query(connection, select) != 0) {
@@ -116,19 +153,19 @@ void showEntries(MYSQL* connection) {
     }
 
     if (mysql_num_rows(result.get()) == 0) {
-        std::cout << "Записей пока нет.\n";
+        std::cout << catalog.text("entries.empty") << '\n';
         return;
     }
 
-    std::cout << "ID | Дата и время       | Тип    | Сумма | Категория | Описание\n";
+    std::cout << catalog.text("entries.header") << '\n';
     while (auto row = mysql_fetch_row(result.get())) {
         std::cout << row[0] << " | " << row[1] << " | "
-                  << (std::string(row[2]) == "income" ? "Доход " : "Расход")
-                  << " | " << row[3] << " | " << row[5] << " | " << row[4] << '\n';
+                  << (std::string(row[2]) == "income" ? catalog.text("type.income") + " " : catalog.text("type.expense"))
+                  << " | " << row[3] << " | " << (row[5] ? row[5] : catalog.text("category.none")) << " | " << row[4] << '\n';
     }
 }
 
-void showUsedCategories(MYSQL* connection) {
+void showUsedCategories(MYSQL* connection, const Catalog& catalog) {
     constexpr char select[] =
         "SELECT categories.entry_type, categories.name, COUNT(*), SUM(ledger_entries.amount) "
         "FROM ledger_entries JOIN categories ON categories.id = ledger_entries.category_id "
@@ -147,32 +184,32 @@ void showUsedCategories(MYSQL* connection) {
     }
 
     if (mysql_num_rows(result.get()) == 0) {
-        std::cout << "Использованных категорий пока нет.\n";
+        std::cout << catalog.text("report.empty") << '\n';
         return;
     }
 
-    std::cout << "Тип | Категория | Записей | Сумма\n";
+    std::cout << catalog.text("report.header") << '\n';
     while (auto row = mysql_fetch_row(result.get())) {
-        std::cout << (std::string(row[0]) == "income" ? "Доход" : "Расход")
+        std::cout << (std::string(row[0]) == "income" ? catalog.text("type.income") : catalog.text("type.expense"))
                   << " | " << row[1] << " | " << row[2] << " | " << row[3] << '\n';
     }
 }
 
-void editDescription(MYSQL* connection) {
+void editDescription(MYSQL* connection, const Catalog& catalog) {
     std::string input;
-    if (!readLine("ID записи: ", input)) {
+    if (!readLine(catalog.text("edit.id") + " ", input)) {
         return;
     }
     unsigned long long id = 0;
     const auto end = input.data() + input.size();
     const auto parsed = std::from_chars(input.data(), end, id);
     if (parsed.ec != std::errc{} || parsed.ptr != end || id == 0) {
-        std::cout << "Введите положительный ID записи.\n";
+        std::cout << catalog.text("edit.invalid_id") << '\n';
         return;
     }
 
     std::string description;
-    if (!readLine("Новое описание (можно оставить пустым): ", description)) {
+    if (!readLine(catalog.text("edit.description") + " ", description)) {
         return;
     }
 
@@ -180,7 +217,7 @@ void editDescription(MYSQL* connection) {
         mysql_stmt_init(connection), mysql_stmt_close
     );
     if (!statement) {
-        std::cerr << "Ошибка MySQL: " << mysql_error(connection) << '\n';
+        std::cerr << catalog.text("error.mysql") << ' ' << mysql_error(connection) << '\n';
         return;
     }
 
@@ -195,18 +232,18 @@ void editDescription(MYSQL* connection) {
     if (mysql_stmt_prepare(statement.get(), update, sizeof(update) - 1) != 0 ||
         mysql_stmt_bind_param(statement.get(), parameters) != 0 ||
         mysql_stmt_execute(statement.get()) != 0) {
-        std::cerr << "Ошибка обновления: " << mysql_stmt_error(statement.get()) << '\n';
+        std::cerr << catalog.text("error.update") << ' ' << mysql_stmt_error(statement.get()) << '\n';
         return;
     }
 
     if (mysql_stmt_affected_rows(statement.get()) == 0) {
-        std::cout << "Запись не найдена или описание уже совпадает.\n";
+        std::cout << catalog.text("edit.no_change") << '\n';
     } else {
-        std::cout << "Описание обновлено.\n";
+        std::cout << catalog.text("edit.updated") << '\n';
     }
 }
 
-int runMenu(std::weak_ptr<MYSQL> weakConnection) {
+int runMenu(std::weak_ptr<MYSQL> weakConnection, const Catalog& catalog) {
     std::future<std::string> pendingSave;
     auto finishSave = [&pendingSave] {
         if (pendingSave.valid()) {
@@ -215,14 +252,20 @@ int runMenu(std::weak_ptr<MYSQL> weakConnection) {
     };
 
     std::string choice;
-    while (readLine("\n1. Добавить доход\n2. Добавить расход\n"
-                    "3. Показать записи\n4. Изменить описание\n"
-                    "5. Показать использованные категории\n0. Выйти\n> ", choice)) {
+    constexpr std::array menuKeys = {
+        "menu.exit", "menu.income", "menu.expense", "menu.entries", "menu.edit", "menu.report"
+    };
+    std::string menu = "\n";
+    for (std::size_t i = 1; i < menuKeys.size(); ++i) {
+        menu += std::to_string(i) + ". " + catalog.text(menuKeys[i]) + '\n';
+    }
+    menu += "0. " + catalog.text(menuKeys[0]) + "\n> ";
+    while (readLine(menu, choice)) {
         if (choice == "0") {
             break;
         }
         if (choice != "1" && choice != "2" && choice != "3" && choice != "4" && choice != "5") {
-            std::cout << "Выберите пункт от 0 до 5.\n";
+            std::cout << catalog.text("menu.invalid") << '\n';
             continue;
         }
 
@@ -230,20 +273,20 @@ int runMenu(std::weak_ptr<MYSQL> weakConnection) {
         finishSave();
         auto connection = weakConnection.lock();
         if (!connection) {
-            std::cerr << "Соединение с MySQL уже закрыто.\n";
+            std::cerr << catalog.text("error.closed") << '\n';
             return 1;
         }
 
         if (choice == "1" || choice == "2") {
             std::string amount;
-            if (!readLine("Сумма: ", amount)) {
+            if (!readLine(catalog.text("entry.amount") + " ", amount)) {
                 break;
             }
 
             static const std::regex amountPattern("[0-9]{1,10}([.,][0-9]{1,2})?");
             if (!std::regex_match(amount, amountPattern) ||
                 amount.find_first_of("123456789") == std::string::npos) {
-                std::cout << "Введите положительную сумму, например 125,50.\n";
+                std::cout << catalog.text("entry.invalid_amount") << '\n';
                 continue;
             }
             if (auto comma = amount.find(','); comma != std::string::npos) {
@@ -251,13 +294,13 @@ int runMenu(std::weak_ptr<MYSQL> weakConnection) {
             }
 
             const bool income = choice == "1";
-            auto category = chooseCategory(connection.get(), income);
+            auto category = chooseCategory(connection.get(), income, catalog);
             if (!category) {
                 continue;
             }
 
             std::string description;
-            if (!readLine("Описание (можно оставить пустым): ", description)) {
+            if (!readLine(catalog.text("entry.description") + " ", description)) {
                 break;
             }
 
@@ -266,13 +309,13 @@ int runMenu(std::weak_ptr<MYSQL> weakConnection) {
                 std::move(description), std::move(*category)
             };
             pendingSave = std::async(std::launch::async, saveEntry,
-                                     std::move(connection), std::move(values));
+                                     std::move(connection), std::move(values), std::cref(catalog));
         } else if (choice == "3") {
-            showEntries(connection.get());
+            showEntries(connection.get(), catalog);
         } else if (choice == "4") {
-            editDescription(connection.get());
+            editDescription(connection.get(), catalog);
         } else {
-            showUsedCategories(connection.get());
+            showUsedCategories(connection.get(), catalog);
         }
     }
     finishSave();
@@ -281,16 +324,35 @@ int runMenu(std::weak_ptr<MYSQL> weakConnection) {
 
 } // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
+    std::string language = "en";
+    if (argc == 3 && std::string_view(argv[1]) == "--lang") {
+        language = argv[2];
+    }
+    if ((argc != 1 && (argc != 3 || std::string_view(argv[1]) != "--lang")) ||
+        (language != "ru" && language != "en")) {
+        std::cerr << "Usage: " << argv[0] << " [--lang ru|en]\n";
+        return 1;
+    }
+
+    const auto relativePath = std::filesystem::path("locales") / (language + ".txt");
+    Catalog catalog;
+    if (!catalog.load(relativePath) &&
+        !catalog.load(std::filesystem::path(argv[0]).parent_path() / relativePath)) {
+        std::cerr << "Cannot load localization file: " << relativePath.string() << '\n';
+        return 1;
+    }
+
+
     auto password = std::getenv("MYSQL_APP_PASSWORD");
     if (!password) {
-        std::cerr << "Set MYSQL_APP_PASSWORD before running.\n";
+        std::cerr << catalog.text("error.password") << '\n';
         return 1;
     }
 
     auto handle = mysql_init(nullptr);
     if (!handle) {
-        std::cerr << "Could not initialize MySQL client.\n";
+        std::cerr << catalog.text("error.initialize") << '\n';
         return 1;
     }
     std::shared_ptr<MYSQL> connection(handle, mysql_close);
@@ -315,7 +377,7 @@ int main() {
         ) ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4
     )sql";
     if (mysql_query(connection.get(), createCategories) != 0) {
-        std::cerr << "Не удалось создать таблицу категорий: "
+        std::cerr << catalog.text("error.create_categories") << ' '
                   << mysql_error(connection.get()) << '\n';
         return 1;
     }
@@ -332,7 +394,7 @@ int main() {
         ) ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4
     )sql";
     if (mysql_query(connection.get(), createTable) != 0) {
-        std::cerr << "Не удалось создать таблицу: " << mysql_error(connection.get()) << '\n';
+        std::cerr << catalog.text("error.create_entries") << ' ' << mysql_error(connection.get()) << '\n';
         return 1;
     }
 
@@ -356,7 +418,7 @@ int main() {
     )sql";
     if (needsMigration && mysql_query(connection.get(), addCategoryColumn) != 0 &&
         mysql_errno(connection.get()) != ER_DUP_FIELDNAME) {
-        std::cerr << "Не удалось обновить таблицу записей: "
+        std::cerr << catalog.text("error.migrate") << ' '
                   << mysql_error(connection.get()) << '\n';
         return 1;
     }
@@ -368,10 +430,10 @@ int main() {
             ('Жильё', 'expense'), ('Прочие расходы', 'expense')
     )sql";
     if (mysql_query(connection.get(), seedCategories) != 0) {
-        std::cerr << "Не удалось добавить начальные категории: "
+        std::cerr << catalog.text("error.seed") << ' '
                   << mysql_error(connection.get()) << '\n';
         return 1;
     }
 
-    return runMenu(connection);
+    return runMenu(connection, catalog);
 }
