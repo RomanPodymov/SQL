@@ -123,14 +123,33 @@ bool validateDescription(std::string_view description, const Catalog& catalog) {
     return true;
 }
 
+class MySQLThreadContext {
+public:
+    MySQLThreadContext() : initialized_(mysql_thread_init() == 0) {}
+
+    ~MySQLThreadContext() {
+        if (initialized_) {
+            mysql_thread_end();
+        }
+    }
+
+    MySQLThreadContext(const MySQLThreadContext&) = delete;
+    MySQLThreadContext& operator=(const MySQLThreadContext&) = delete;
+
+    bool initialized() const {
+        return initialized_;
+    }
+
+private:
+    bool initialized_;
+};
+
 std::string saveEntry(std::shared_ptr<MYSQL> connection,
                       std::array<std::string, 4> values, const Catalog& catalog) {
-    if (mysql_thread_init() != 0) {
+    MySQLThreadContext threadContext;
+    if (!threadContext.initialized()) {
         return catalog.text("error.thread");
     }
-    struct MySQLThreadCleanup {
-        ~MySQLThreadCleanup() { mysql_thread_end(); }
-    } cleanup;
 
     std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> statement(
         mysql_stmt_init(connection.get()), mysql_stmt_close
